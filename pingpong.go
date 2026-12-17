@@ -11,7 +11,7 @@ import (
 	"math"
 	"net"
 	"os"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,16 +35,16 @@ import (
 
 // Command-line flags.
 var (
-	mode       = flag.String("mode", "", "run mode: 'server' or 'client'")
-	bind       = flag.String("bind", "0.0.0.0", "IP address the server listens on")
-	port       = flag.Int("port", 9000, "TCP/UDP port for the server (must be > 1024), and the client's default port")
-	proto      = flag.String("proto", "tcp", "protocol for client: 'tcp' or 'udp'")
-	addr       = flag.String("addr", "", "IP or hostname (with optional :port) of the server")
-	minSize    = flag.Int("minsize", 1, "minimum packet size (bytes)")
-	maxSize    = flag.Int("maxsize", 32768, "maximum packet size (bytes): at most 65535 for TCP, 65507 for UDP")
-	count      = flag.Int("count", 3000, "number of packets to send per size")
-	timeoutSec = flag.Int("timeout", 5, "per‑packet timeout in seconds (client only)")
-	stepSize   = flag.Int("step", 0, "step size in bytes for packet size increment; 0 means exponential (doubling) from minsize")
+	mode     = flag.String("mode", "", "run mode: 'server' or 'client'")
+	bind     = flag.String("bind", "0.0.0.0", "IP address the server listens on")
+	port     = flag.Int("port", 9000, "TCP/UDP port for the server (must be > 1024), and the client's default port")
+	proto    = flag.String("proto", "tcp", "protocol for client: 'tcp' or 'udp'")
+	addr     = flag.String("addr", "", "IP or hostname (with optional :port) of the server")
+	minSize  = flag.Int("minsize", 1, "minimum packet size (bytes)")
+	maxSize  = flag.Int("maxsize", 32768, "maximum packet size (bytes): at most 65535 for TCP, 65507 for UDP")
+	count    = flag.Int("count", 3000, "number of packets to send per size")
+	timeout  = flag.Duration("timeout", 5*time.Second, "per‑packet timeout, for example 500ms or 5s (client only)")
+	stepSize = flag.Int("step", 0, "step size in bytes for packet size increment; 0 means exponential (doubling) from minsize")
 )
 
 const (
@@ -66,8 +66,6 @@ type rttStats struct {
 	StdDev  time.Duration
 	DropPct float64
 }
-
-var headerPrinted bool
 
 // runServer echoes TCP and UDP traffic on the same port. It returns only
 // when a listener cannot be opened: the accept loop runs until the
@@ -171,23 +169,22 @@ func runServer(bind string, port int) error {
 	}
 }
 
-// echoTCP reads the payload and sends the length and the payload back.
+// echoTCP reads the payload and sends the length and the payload back
+// in one writev, so that they can go out in one segment.
 func echoTCP(c net.Conn, lenBuf, payload []byte) error {
 	if _, err := io.ReadFull(c, payload); err != nil {
 		return fmt.Errorf("read payload error: %w", err)
 	}
-	if _, err := c.Write(lenBuf); err != nil {
-		return fmt.Errorf("write length error: %w", err)
-	}
-	if _, err := c.Write(payload); err != nil {
-		return fmt.Errorf("write payload error: %w", err)
+	bufs := net.Buffers{lenBuf, payload}
+	if _, err := bufs.WriteTo(c); err != nil {
+		return fmt.Errorf("write echo error: %w", err)
 	}
 	return nil
 }
 
 // runClient checks the arguments, builds the list of packet sizes and
 // runs the TCP or UDP test against address.
-func runClient(proto, address string, minSize, maxSize, count, timeoutSec, step int) error {
+func runClient(proto, address string, minSize, maxSize, count, step int, timeout time.Duration) error {
 	if minSize <= 0 || maxSize < minSize {
 		return fmt.Errorf("invalid size range")
 	}
@@ -201,15 +198,15 @@ func runClient(proto, address string, minSize, maxSize, count, timeoutSec, step 
 	if count <= 0 {
 		return fmt.Errorf("count must be positive")
 	}
-	if timeoutSec <= 0 {
+	if timeout <= 0 {
 		return fmt.Errorf("timeout must be positive")
 	}
 	if step < 0 {
 		return fmt.Errorf("step must be >= 0")
 	}
-	timeout := time.Duration(timeoutSec) * time.Second
 	sizes := generateSizes(minSize, maxSize, step)
 
+	printHeader()
 	switch proto {
 	case "tcp":
 		return clientTCP(address, sizes, count, timeout)
@@ -220,18 +217,18 @@ func runClient(proto, address string, minSize, maxSize, count, timeoutSec, step 
 	}
 }
 
-// generateSizes returns the packet sizes to test: min, 2*min, 4*min, ...
-// when step is 0, otherwise min, min+step, ... up to max. The caller
-// makes sure that 0 < min <= max.
-func generateSizes(min, max, step int) []int {
+// generateSizes returns the packet sizes to test: lo, 2*lo, 4*lo, ...
+// when step is 0, otherwise lo, lo+step, ... up to hi. The caller
+// makes sure that 0 < lo <= hi.
+func generateSizes(lo, hi, step int) []int {
 	var res []int
-	for v := min; ; {
+	for v := lo; ; {
 		res = append(res, v)
 		inc := step
 		if step == 0 {
 			inc = v
 		}
-		if inc > max-v { // also stops an overflow of v
+		if inc > hi-v { // also stops an overflow of v
 			return res
 		}
 		v += inc
@@ -261,7 +258,8 @@ func clientTCP(address string, sizes []int, count int, timeout time.Duration) er
 		msg := make([]byte, 4+sz)
 		binary.BigEndian.PutUint32(msg, uint32(sz))
 
-		for i := 0; i < count; i++ {
+		// Packet 0 is a warm-up and is not timed.
+		for i := 0; i <= count; i++ {
 			if err = conn.SetDeadline(time.Now().Add(timeout)); err != nil {
 				return fmt.Errorf("set deadline: %w", err)
 			}
@@ -275,11 +273,11 @@ func clientTCP(address string, sizes []int, count int, timeout time.Duration) er
 			if pl := int(binary.BigEndian.Uint32(msg)); pl != sz {
 				return fmt.Errorf("size mismatch: sent %d, got %d", sz, pl)
 			}
-			rtts = append(rtts, time.Since(start))
+			if i > 0 {
+				rtts = append(rtts, time.Since(start))
+			}
 		}
-		stats := calculateStats(sz, rtts)
-		printHeader()
-		printStats(stats, count)
+		printStats(calculateStats(sz, rtts), count)
 	}
 	return nil
 }
@@ -318,7 +316,8 @@ func clientUDP(address string, sizes []int, count int, timeout time.Duration) er
 		// so an echo that is 256 packets late can match a 1-byte packet.
 		id := pkt[:min(sz, 8)]
 
-		for i := 0; i < count; i++ {
+		// Packet 0 is a warm-up: it is not timed and its loss is not counted.
+		for i := 0; i <= count; i++ {
 			seq++
 			var seqBytes [8]byte
 			binary.LittleEndian.PutUint64(seqBytes[:], seq)
@@ -332,6 +331,9 @@ func clientUDP(address string, sizes []int, count int, timeout time.Duration) er
 			if err != nil {
 				return err
 			}
+			if i == 0 {
+				continue
+			}
 			if !ok {
 				dropped++
 				continue
@@ -342,7 +344,6 @@ func clientUDP(address string, sizes []int, count int, timeout time.Duration) er
 		stats := calculateStats(sz, rtts)
 		stats.Dropped = dropped
 		stats.DropPct = float64(dropped) / float64(count) * 100
-		printHeader()
 		printStats(stats, count)
 	}
 	return nil
@@ -378,9 +379,7 @@ func calculateStats(size int, rtts []time.Duration) rttStats {
 	if len(rtts) == 0 {
 		return rttStats{Size: size}
 	}
-	sort.Slice(rtts, func(i, j int) bool { return rtts[i] < rtts[j] })
-	min := rtts[0]
-	max := rtts[len(rtts)-1]
+	slices.Sort(rtts)
 
 	var sum, sumSq float64
 	for _, d := range rtts {
@@ -404,26 +403,19 @@ func calculateStats(size int, rtts []time.Duration) rttStats {
 	return rttStats{
 		Size:   size,
 		Count:  len(rtts),
-		Min:    min,
-		Max:    max,
+		Min:    rtts[0],
+		Max:    rtts[len(rtts)-1],
 		Mean:   mean,
 		Median: median,
 		StdDev: stddev,
 	}
 }
 
-// printHeader prints the table header once, before the first row.
-// The clients call it for every packet size, so the global flag
-// headerPrinted makes the later calls do nothing.
-// Columns: packet size, packets sent, echoes received, drop percentage,
+// printHeader prints the table header. Columns: packet size, packets sent, echoes received, drop percentage,
 // then min, mean, median, max and standard deviation in milliseconds.
 func printHeader() {
-	if headerPrinted {
-		return
-	}
 	fmt.Printf("%-8s %-8s %-8s %-7s %-10s %-10s %-10s %-10s %-8s\n",
 		"SIZE", "SEND", "OK", "DROP%", "MIN(ms)", "MEAN(ms)", "MEDIAN(ms)", "MAX(ms)", "STDDEV(ms)")
-	headerPrinted = true
 }
 
 // printStats prints one table row. Durations are cut to whole
@@ -472,7 +464,7 @@ func main() {
 		// No port given: use -port. Brackets around a bare IPv6 address go.
 		address = net.JoinHostPort(strings.Trim(address, "[]"), strconv.Itoa(*port))
 	}
-	if err := runClient(*proto, address, *minSize, *maxSize, *count, *timeoutSec, *stepSize); err != nil {
+	if err := runClient(*proto, address, *minSize, *maxSize, *count, *stepSize, *timeout); err != nil {
 		log.Fatalf("[CLIENT] %v", err)
 	}
 }
